@@ -15,6 +15,8 @@ import (
 // fakeZones is Windows' time zone and region, with zone names as Windows' ICU gives them.
 type fakeZones struct {
 	zoneNow, regionNow string
+	zoneReads          int
+	failNextRead       bool
 	calls              []string
 	readsAs            string // when set, the zone browsers read, as if something set Windows back
 	failSet            bool
@@ -27,7 +29,14 @@ var windowsZoneOf = map[string]string{
 	"America/Los_Angeles": "Pacific Standard Time", "America/Chicago": "Central Standard Time",
 }
 
-func (f *fakeZones) zone() (string, error)   { return f.zoneNow, nil }
+func (f *fakeZones) zone() (string, error) {
+	f.zoneReads++
+	if f.failNextRead {
+		f.failNextRead = false
+		return "", errors.New("temporary read failure")
+	}
+	return f.zoneNow, nil
+}
 func (f *fakeZones) region() (string, error) { return f.regionNow, nil }
 func (f *fakeZones) setZone(id string) error {
 	if f.failSet {
@@ -267,6 +276,66 @@ func TestAlibiOffBeforeTheFirstLookChangesNothing(t *testing.T) {
 	g.setWish(&wish{Configuration: "browserDefault"})
 	if len(f.calls) > 0 {
 		t.Errorf("Off moved Windows before the connection was known: %v", f.calls)
+	}
+}
+
+func TestClearingAPlaceOfflineRestoresOnlyWhatTheAgentSet(t *testing.T) {
+	for _, changedZone := range []string{"", "Eastern Standard Time"} {
+		g, f, _ := newAgent(t)
+		g.vpn = nil
+		g.lastErr = errors.New("offline")
+		g.homeFile = filepath.Join(t.TempDir(), "home.json")
+		g.setWish(&wish{Configuration: "oslo", Timezone: "Europe/Oslo"})
+		if f.zoneNow != "W. Europe Standard Time" || f.regionNow != "NO" {
+			t.Fatalf("place never applied: %+v", f)
+		}
+		want := home
+		if changedZone != "" {
+			f.zoneNow, want.Zone = changedZone, changedZone
+		}
+		g.setWish(nil)
+		if f.zoneNow != want.Zone || f.regionNow != want.Region {
+			t.Errorf("offline: Windows on %s/%s, want %v", f.zoneNow, f.regionNow, want)
+		}
+		if h := readHomeFile(t, g.homeFile); h.setting != want || h.Held != nil || h.Pending != nil {
+			t.Errorf("offline: home.json %+v", h)
+		}
+		if s := readState(t, g.state); s.System != "" {
+			t.Errorf("still reporting a held zone: %s", s.System)
+		}
+	}
+}
+
+func TestUnchangedPassReadsTheZoneOnce(t *testing.T) {
+	for _, sync := range []bool{false, true} {
+		g, f := newHomeAgent(t)
+		g.sync = func() bool { return sync }
+		g.reassert()
+		f.zoneReads, f.calls = 0, nil
+		g.reassert()
+		if f.zoneReads != 1 || len(f.calls) != 0 {
+			t.Errorf("sync %v: %d reads, changes %v", sync, f.zoneReads, f.calls)
+		}
+	}
+}
+
+func TestFailedReadDefersRestoringAManualChange(t *testing.T) {
+	g, f := newHomeAgent(t)
+	g.reassert()
+	g.vpn = nil
+	f.zoneNow = "Eastern Standard Time"
+	f.calls, f.failNextRead = nil, true
+	g.reassert()
+	if len(f.calls) != 0 || readState(t, g.state).System != "" {
+		t.Fatalf("changed or claimed Windows after a failed read: %+v", f)
+	}
+	if h := readHomeFile(t, g.homeFile); h.Pending != nil || h.Held == nil || *h.Held != tajik {
+		t.Fatalf("lost the previous recovery state: %+v", h)
+	}
+	g.reassert()
+	want := setting{"Eastern Standard Time", home.Region}
+	if h := readHomeFile(t, g.homeFile); h.setting != want || h.Held != nil || f.zoneNow != want.Zone || f.regionNow != want.Region {
+		t.Fatalf("retry: Windows %s/%s, home %+v", f.zoneNow, f.regionNow, h)
 	}
 }
 

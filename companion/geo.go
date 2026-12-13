@@ -27,7 +27,7 @@ const (
 )
 
 // cover is a place in the shape Alibi's checkedCover() takes (js/sites.js). Coordinates GeoJS
-// doesn't have are left out, and Alibi clears the old ones.
+// doesn't have are left out. Alibi retains the last complete location until it gets a full update.
 type cover struct {
 	Timezone string   `json:"timezone"`
 	Locale   string   `json:"locale"`

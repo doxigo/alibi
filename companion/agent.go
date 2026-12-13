@@ -139,6 +139,7 @@ type agentConfig struct {
 
 // agentReport is what the tray hears from the agent.
 type agentReport struct {
+	Sequence    uint64  // assigned under the agent lock before concurrent callers deliver reports
 	Place       cover   // the connection's place; empty before the first answer
 	Err         error   // why the last look failed, if it did
 	Wish        *wish   // the place Alibi's running browsers ask for; nil for none
@@ -161,13 +162,14 @@ func runAgent(ctx context.Context, a agentConfig) error {
 // so it can put the system right the moment either changes, or something else moves it.
 type agent struct {
 	agentConfig
-	mu      sync.Mutex
-	found   cover // as GeoJS gave it
-	have    bool
-	lastErr error
-	lookup  lookupStatus
-	wish    *wish
-	h       *homeState // home as it stands, from agentConfig's at first
+	mu       sync.Mutex
+	sequence uint64
+	found    cover // as GeoJS gave it
+	have     bool
+	lastErr  error
+	lookup   lookupStatus
+	wish     *wish
+	h        *homeState // home as it stands, from agentConfig's at first
 	// finish has run: the agent has let go for good and moves nothing more, as the session ends or it quits.
 	finished bool
 }
@@ -298,7 +300,8 @@ func (g *agent) syncLocked() agentReport {
 }
 
 func (g *agent) reportLocked(system, target string) agentReport {
-	r := agentReport{Err: g.lastErr, Wish: g.wish, System: system, Target: target, Elsewhere: g.clockElsewhere, VPN: g.vpnUp(),
+	g.sequence++
+	r := agentReport{Sequence: g.sequence, Place: g.found, Err: g.lastErr, Wish: g.wish, System: system, Target: target, Elsewhere: g.clockElsewhere, VPN: g.vpnUp(),
 		AutoZone: g.autoZoneOn()}
 	if g.unsupported != nil || g.clockElsewhere {
 		return r
@@ -459,7 +462,10 @@ func sameSetting(a, b *setting) bool { return a == nil && b == nil || a != nil &
 // letGoLocked puts the system back home, once, if it's still where the agent left it, and from then on
 // holds it nowhere: Windows is yours again. Moved since by someone else, it stays put, and that's home.
 func (g *agent) letGoLocked() {
-	g.noticeLocked()
+	if _, known := g.noticeLocked(); !known {
+		g.logf("couldn't check the current time zone and region before restoring them")
+		return
+	}
 	h := g.homeLocked()
 	if h.Held == nil {
 		return
@@ -550,11 +556,6 @@ func (g *agent) settle(found cover, have bool, w *wish) (cover, string, string) 
 	}
 	place := g.placeOf(w)
 	syncing := g.sync == nil || g.sync()
-	var now setting
-	known := false
-	if !g.dryRun {
-		now, known = g.noticeLocked()
-	}
 	if g.autoZoneOn() {
 		// Windows' own automatic time zone sets the zone from where you really are. The agent leaves
 		// Windows alone meanwhile, as Whereabouts does, rather than putting the zone back every time;
@@ -567,8 +568,20 @@ func (g *agent) settle(found cover, have bool, w *wish) (cover, string, string) 
 		}
 		return found, "", ""
 	}
-	if !g.dryRun && !syncing {
-		g.letGoLocked()
+	var now setting
+	if !g.dryRun {
+		// A browser can request a place and clear it before the first successful lookup.
+		// With no VPN, restoring what we held needs no network answer.
+		if !syncing || (place == "" && !have && !g.vpnUp()) {
+			g.letGoLocked()
+		} else {
+			var known bool
+			now, known = g.noticeLocked()
+			if !known {
+				g.logf("couldn't check the current time zone and region, leaving both unchanged")
+				return found, "", ""
+			}
+		}
 	}
 	home := g.homeLocked().setting
 	var want setting
@@ -606,11 +619,9 @@ func (g *agent) settle(found cover, have bool, w *wish) (cover, string, string) 
 		return found, "", expected
 	}
 	changed := false
-	if syncing {
-		if !known || now != want {
-			if err := g.intendLocked(want); err != nil {
-				return found, "", expected
-			}
+	if syncing && now != want {
+		if err := g.intendLocked(want); err != nil {
+			return found, "", expected
 		}
 		changed, err = apply(g.sys, want)
 		if changed || g.homeLocked().Pending != nil {

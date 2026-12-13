@@ -1,4 +1,4 @@
-import { coordinates, coverFor, followIp, isActive, siteKey } from './sites.js'
+import { coordinates, coverFor, followIp, hasCoordinates, isActive, siteKey } from './sites.js'
 
 export const COVER_FIELDS = ['configuration', 'timezone', 'locale', 'lat', 'lon', 'useDebuggerApi', 'sealWebRtc', 'expiresAt']
 export const SETTINGS_KEYS = [...COVER_FIELDS.filter((key) => key !== 'expiresAt'), 'sites', 'profiles']
@@ -46,14 +46,22 @@ export const exportSettings = (stored) => ({
   sites: stored.sites ?? {}, profiles: stored.profiles ?? {},
 })
 
+const savedCover = (value, temporary = false, previous) => {
+  const cover = checkedSettingsCover(value, temporary)
+  if (cover.configuration !== 'ipAddress' || (cover.timezone && cover.locale && hasCoordinates(cover))) return cover
+  // Older versions saved partial IP results. Let the user change mode or WebRTC while waiting for a refresh.
+  if (previous && ['configuration', 'timezone', 'locale', 'lat', 'lon'].every((key) => (previous[key] ?? null) === cover[key])) return cover
+  throw new Error('IP location is incomplete. Choose Match my IP address again.')
+}
+
 export const checkedImport = (value) => {
   if (!object(value) || value.version !== 1 || Object.keys(value).some((key) => !['version', 'cover', 'sites', 'profiles'].includes(key))) throw new Error('Unsupported Alibi backup. Expected version 1.')
-  const result = { ...checkedSettingsCover(value.cover), sites: {}, profiles: {} }
+  const result = { ...savedCover(value.cover), sites: {}, profiles: {} }
   for (const kind of ['sites', 'profiles']) {
     const entries = value[kind] ?? {}
     if (!object(entries) || Object.keys(entries).length > (kind === 'sites' ? 1000 : 100)) throw new Error(`Too many or invalid ${kind}.`)
     result[kind] = Object.fromEntries(Object.entries(entries).map(([name, cover]) => [
-      kind === 'sites' ? checkedSite(name) : limited(name, 80, 'profile name'), checkedSettingsCover(cover, kind === 'sites'),
+      kind === 'sites' ? checkedSite(name) : limited(name, 80, 'profile name'), savedCover(cover, kind === 'sites'),
     ]))
   }
   return result
@@ -101,20 +109,27 @@ export const settingsChange = (stored, action, now = Date.now()) => {
   switch (action.command) {
     case 'cover': {
       const site = action.site == null ? null : checkedSite(action.site)
-      const previous = site && Object.hasOwn(sites, site) ? sites[site] : exportSettings({ ...stored, configuration: stored.configuration ?? 'custom' }).cover
+      const creating = site && !Object.hasOwn(sites, site)
+      const previous = site && !creating ? sites[site] : exportSettings({ ...stored, configuration: stored.configuration ?? 'custom' }).cover
       if (!object(action.changes)) throw new Error('Invalid cover changes.')
-      const cover = checkedSettingsCover({ ...previous, ...action.changes }, !!site)
-      if (!site) return cover
-      const next = { ...sites, [site]: cover }
-      if (Object.keys(next).length > 1000) throw new Error('At most 1,000 site rules are supported.')
-      return { sites: next }
+      const cover = savedCover({ ...previous, ...action.changes }, !!site, creating || action.ipChecked ? undefined : previous)
+      const changes = site ? { sites: { ...sites, [site]: cover } } : cover
+      if (site && Object.keys(changes.sites).length > 1000) throw new Error('At most 1,000 site rules are supported.')
+      const checked = action.ipChecked
+      if (cover.configuration === 'ipAddress' && Number.isSafeInteger(checked) && checked > 0 && checked <= now) {
+        if (checked < (stored.ipStatus?.checked ?? 0)) throw new Error('IP location changed. Choose Match my IP address again.')
+        const { timezone, locale, lat, lon } = cover
+        Object.assign(changes, followIp({ ...stored, ...changes }, { timezone, locale, lat, lon }))
+        changes.ipStatus = { checked, lastSuccess: checked, source: 'GeoJS' }
+      }
+      return changes
     }
     case 'removeSite':
       delete sites[checkedSite(action.site)]
       return { sites }
     case 'profile': {
       const name = limited(action.name, 80, 'profile name')
-      const profiles = { ...stored.profiles, [name]: checkedSettingsCover(action.cover) }
+      const profiles = { ...stored.profiles, [name]: savedCover(action.cover) }
       if (Object.keys(profiles).length > 100) throw new Error('At most 100 profiles are supported.')
       return { profiles }
     }
@@ -158,7 +173,10 @@ export const settingsWriter = (storage) => {
   let pending = Promise.resolve()
   return (action) => {
     const write = pending.then(async () => {
-      const stored = await storage.get(action.command === 'undoImport' ? [...SETTINGS_KEYS, 'importUndo'] : action.command === 'ip' ? [...SETTINGS_KEYS, 'ipStatus'] : SETTINGS_KEYS)
+      const keys = [...SETTINGS_KEYS]
+      if (action.command === 'undoImport') keys.push('importUndo')
+      if (action.command === 'ip' || action.ipChecked) keys.push('ipStatus')
+      const stored = await storage.get(keys)
       const changes = settingsChange(stored, action)
       if (Object.keys(changes).some((key) => JSON.stringify(changes[key]) !== JSON.stringify(stored[key]))) await storage.set(changes)
       return { ...stored, ...changes }
@@ -177,7 +195,7 @@ export const saveSettings = async (action) => {
 export const lookupIp = async () => {
   const answer = await chrome.runtime.sendMessage({ lookupIp: true })
   if (!answer?.ok) throw new Error(answer?.error ?? 'Could not look up your IP address.')
-  return answer.cover
+  return { cover: answer.cover, checked: answer.checked }
 }
 
 export const recoverDeep = async (tabId, site) => {

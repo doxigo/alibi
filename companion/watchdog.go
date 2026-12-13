@@ -79,6 +79,45 @@ type leakReport struct {
 	DNSErr string
 }
 
+// DNS and IPv6 probes run outside the tray lock. Their results belong only to
+// the connection that started them, even if a later exit reuses the same IP.
+type connectionState struct {
+	lastReport uint64
+	place      cover
+	looked     bool
+	lookErr    error
+	vpn        bool
+	generation uint64
+	leaks      leakReport
+}
+
+func (s *connectionState) recordConnection(r agentReport) (accepted, recheck bool) {
+	if r.Sequence <= s.lastReport {
+		return false, false
+	}
+	s.lastReport = r.Sequence
+	changed := s.vpn != r.VPN || (s.lookErr != nil) != (r.Err != nil)
+	s.vpn, s.lookErr = r.VPN, r.Err
+	if r.Place.Country != "" {
+		changed = changed || !s.looked || r.Place.IP != s.place.IP || r.Place.Country != s.place.Country
+		s.place, s.looked = r.Place, true
+	}
+	if !changed {
+		return true, false
+	}
+	s.generation++
+	s.leaks = leakReport{}
+	return true, s.looked && s.lookErr == nil
+}
+
+func (s *connectionState) recordLeaks(generation uint64, r leakReport) bool {
+	if s.generation != generation || !s.looked || s.lookErr != nil {
+		return false
+	}
+	s.leaks = r
+	return true
+}
+
 // leakChecker looks at IPv6 and DNS. Its parts are swapped out in tests.
 type leakChecker struct {
 	resolverIP func(context.Context) (string, error)
@@ -107,7 +146,7 @@ func remembered(about func(context.Context, string) (geoAnswer, error), keep tim
 			return hit.geoAnswer, nil
 		}
 		a, err := about(ctx, ip)
-		if err == nil {
+		if err == nil && a.Country != "" {
 			mu.Lock()
 			seen[ip] = answer{now(), a}
 			mu.Unlock()
@@ -143,6 +182,9 @@ func (c leakChecker) check(ctx context.Context) leakReport {
 	} else {
 		at.IP = ip
 		r.DNS = at
+		if at.Country == "" {
+			r.DNSErr = "No country in the DNS resolver lookup"
+		}
 	}
 	if at, err := c.overIPv6(ctx); err != nil {
 		r.IPv6, r.IPv6Err = "unknown", err.Error()
@@ -161,6 +203,17 @@ const (
 	fine
 	wrong
 )
+
+// Pending checks change the icon, but only a verified recovery clears a warning.
+type alertState struct{ problems string }
+
+func (a *alertState) update(v verdict, problems string) bool {
+	if v == unknown || problems == a.problems {
+		return false
+	}
+	a.problems = problems
+	return true
+}
 
 // judge says whether the connection is where it's meant to be, and if not, why, in sentences for an
 // alert. home is the home country ("" when unknown).
@@ -192,7 +245,7 @@ func judge(place cover, leaks leakReport, home string, s settings) (verdict, []s
 	if len(problems) > 0 {
 		return wrong, problems
 	}
-	if leaks.IPv6 == "" || leaks.IPv6 == "unknown" || leaks.DNSErr != "" || leaks.Checked.IsZero() {
+	if leaks.IPv6 != "seen" || leaks.IPv6At.Country == "" || leaks.DNS.Country == "" || leaks.DNSErr != "" || leaks.Checked.IsZero() {
 		return unknown, nil
 	}
 	return fine, nil

@@ -404,8 +404,12 @@ func agentCommand(sys system, options []string, stderr io.Writer) error {
 			case <-recheck:
 			case <-tick.C:
 			}
+			current := tray.snapshot()
+			if !current.looked || current.lookErr != nil {
+				continue
+			}
 			look, done := context.WithTimeout(ctx, 30*time.Second)
-			tray.setLeaks(checker.check(look))
+			tray.setLeaks(current.generation, checker.check(look))
 			done()
 		}
 	}()

@@ -9,6 +9,16 @@ for (const pair of [[null, 10], [91, 0], [0, 181], [Infinity, 0], [true, 0], [' 
   assert.throws(() => checkedCover({ ...tokyo, lat: pair[0], lon: pair[1] }))
 }
 const backup = exportSettings({ ...tokyo, sites: { 'a.test': tokyo }, profiles: { Work: tokyo } })
+const partial = { ...tokyo, configuration: 'ipAddress', lat: null, lon: null }
+assert.throws(() => checkedImport({ ...backup, cover: partial }), /incomplete/)
+assert.throws(() => settingsChange(tokyo, { command: 'cover', changes: partial }), /incomplete/)
+assert.equal(settingsChange(partial, { command: 'cover', changes: { sealWebRtc: true } }).sealWebRtc, true)
+assert.equal(settingsChange(partial, { command: 'cover', changes: { configuration: 'browserDefault' } }).configuration, 'browserDefault')
+const verified = settingsChange({ ...partial, sites: { 'a.test': partial, 'b.test': tokyo } },
+  { command: 'cover', changes: { ...tokyo, configuration: 'ipAddress' }, ipChecked: 100 }, 110)
+assert.equal(verified.sites['a.test'].lat, 0)
+assert.deepEqual(verified.sites['b.test'], tokyo)
+assert.equal(verified.ipStatus.lastSuccess, 100)
 assert.equal(checkedImport(backup).sites['a.test'].lat, 0)
 assert.throws(() => checkedImport({ ...backup, version: 2 }))
 assert.throws(() => checkedSettingsCover({ ...tokyo, injected: true }))

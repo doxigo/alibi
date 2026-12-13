@@ -17,6 +17,16 @@ out.push(new Date(2024, 2, 31, 2, 30).getTime(), new Date(2024, 9, 27, 12).getTi
 out.push(new Date('2024-06-01T10:00').getTime(), new Date('2024-06-01').getTime(), Date.parse('Jun 1 2024 10:00'))
 out.push(new Date('2024-06-01T10:00Z').getTime(), Date.parse('Sat, 01 Jun 2024 10:00:00 GMT'))
 const s = new Date(1717236000000); s.setHours(23, 15); s.setDate(31); out.push(s.getTime())
+const changing = new Date(0)
+for (const transition of [Date.UTC(2024, 2, 10, 7), Date.UTC(2024, 10, 3, 6), Date.UTC(2024, 2, 31, 1)]) {
+  for (const t of [transition - 1, transition, transition - 1, NaN, transition + 1]) {
+    changing.setTime(t)
+    out.push(changing.getHours(), changing.getMinutes(), changing.getSeconds(), changing.getMilliseconds(),
+      changing.getYear(), changing.getFullYear(), changing.getMonth(), changing.toDateString(), changing.toTimeString())
+  }
+}
+changing.setHours({ valueOf() { new Date(0).getHours(); return 7 } })
+out.push(changing.getTime(), changing.getHours())
 const y = new Date(NaN); y.setFullYear(2020); out.push(y.getTime())
 out.push(String(new Date(NaN)), typeof Date(), new Date(5) instanceof Date, Date.prototype.constructor === Date)
 console.log(JSON.stringify(out))
@@ -31,6 +41,54 @@ const run = (tz, spoof) =>
 for (const zone of ['America/New_York', 'Pacific/Apia', 'Europe/Berlin', 'Asia/Kolkata', 'America/Sao_Paulo', 'Australia/Lord_Howe']) {
   assert.deepEqual(run('America/New_York', zone), run(zone), zone)
   console.log('ok', zone)
+}
+
+execFileSync('node', ['--no-warnings', '--input-type=module', '-e', `
+  import assert from 'node:assert/strict'
+  import stealth from ${JSON.stringify(new URL('../js/stealth.js', import.meta.url).href)}
+  let allocations = 0
+  globalThis.Date = new Proxy(Date, { construct(target, args, newTarget) {
+    allocations++
+    return Reflect.construct(target, args, newTarget)
+  } })
+  const methods = ['zonedDateTimeISO', 'plainDateTimeISO', 'plainDateISO', 'plainTimeISO']
+  globalThis.Temporal = { Now: {
+    timeZoneId: () => 'UTC', instant: () => 1,
+    ...Object.fromEntries(methods.map(name => [name, (zone = 'UTC') => zone])),
+  } }
+  const instant = Temporal.Now.instant
+  stealth({ timezone: 'Asia/Tokyo' })
+  assert.equal(Temporal.Now.timeZoneId(), 'Asia/Tokyo')
+  assert.equal(Temporal.Now.instant, instant)
+  for (const name of methods) {
+    assert.equal(Temporal.Now[name](), 'Asia/Tokyo')
+    assert.equal(Temporal.Now[name](undefined), 'Asia/Tokyo')
+    for (const explicit of ['UTC', null, { timeZoneId: 'Europe/Oslo' }]) {
+      assert.equal(Temporal.Now[name](explicit), explicit)
+    }
+  }
+  const d = new Date(0)
+  const before = allocations
+  for (let hour = 0; hour < 24; hour++) {
+    d.setTime(hour * 3600000)
+    assert.equal(d.getHours(), (hour + 9) % 24)
+    assert.equal(d.getMinutes(), 0)
+  }
+  assert.equal(allocations, before, 'local getters should reuse their private Date')
+`], { stdio: 'inherit' })
+console.log('ok Temporal defaults and local getter allocations')
+
+if (globalThis.Temporal?.Now?.timeZoneId) {
+  execFileSync('node', ['--no-warnings', '--input-type=module', '-e', `
+    import assert from 'node:assert/strict'
+    import stealth from ${JSON.stringify(new URL('../js/stealth.js', import.meta.url).href)}
+    stealth({ timezone: 'Europe/Oslo' })
+    assert.equal(Temporal.Now.timeZoneId(), 'Europe/Oslo')
+    assert.equal(Temporal.Now.zonedDateTimeISO().timeZoneId, 'Europe/Oslo')
+    assert.equal(Temporal.Now.zonedDateTimeISO('UTC').timeZoneId, 'UTC')
+    assert.throws(() => Temporal.Now.plainDateISO(null), TypeError)
+  `], { stdio: 'inherit', env: { ...process.env, TZ: 'UTC' } })
+  console.log('ok native Temporal')
 }
 
 // Locale defaults + geolocation shape, in one spoofed process.
@@ -68,8 +126,10 @@ execFileSync('node', ['--no-warnings', '--input-type=module', '-e', `
   import assert from 'node:assert/strict'
   const { default: s } = await import(${JSON.stringify(new URL('../js/stealth.js', import.meta.url).href)})
   const native = Date
+  const nowZone = globalThis.Temporal?.Now?.timeZoneId
   s({ configuration: 'ipAddress', timezone: 'Europe/Oslo', locale: 'nb-NO' })
   assert.equal(Date, native)
+  assert.equal(globalThis.Temporal?.Now?.timeZoneId, nowZone)
   assert.equal(navigator.language, 'nb-NO')
   assert.equal(s({ configuration: 'oslo', timezone: 'Europe/Oslo' }).state, 'reload-required')
   assert.equal(Date, native, 'changing an already patched realm requires a reload')
@@ -215,8 +275,7 @@ assert.deepEqual(followIp({ ...stored, ...stockholm, sites: { 'b.com': tokyo } }
 assert.deepEqual(followIp({ ...tokyo, sites: { 'a.com': oslo } }, stockholm), { sites: { 'a.com': { ...oslo, ...stockholm } } })
 assert.equal(followsIp({ ...tokyo, sites: { 'b.com': tokyo } }), false)
 assert.equal(followsIp({ sites: { 'a.com': oslo } }), true)
-// Whereabouts leaves out coordinates it doesn't have; they must still clear the old ones.
-assert.deepEqual(checkedCover({ timezone: 'Europe/Stockholm', locale: 'sv-SE' }), { timezone: 'Europe/Stockholm', locale: 'sv-SE', lat: null, lon: null })
+assert.throws(() => checkedCover({ timezone: 'Europe/Stockholm', locale: 'sv-SE' }), /coordinates/)
 assert.throws(() => checkedCover({ timezone: 'Mars/Olympus', locale: 'sv-SE' }))
 assert.throws(() => checkedCover({ locale: 'sv-SE' }))
 console.log('ok match my IP')

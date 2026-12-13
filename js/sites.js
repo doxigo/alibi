@@ -92,12 +92,13 @@ export const ipCover = async () => {
   return checkedCover({ timezone: ip.timezone, locale: `${language}-${region}`, lat: ip.latitude, lon: ip.longitude })
 }
 
-// A place from outside Alibi (GeoJS, Whereabouts) as a cover. A missing or unknown zone or locale
-// would break pages, so it throws instead.
+// Automatic lookups must never turn a previously active geolocation override off.
 export const checkedCover = ({ timezone, locale, lat, lon }) => {
   if (typeof timezone !== 'string') throw new Error('No time zone')
   new Intl.DateTimeFormat('en-US', { timeZone: timezone })
-  return { timezone, locale: new Intl.Locale(locale).toString(), ...coordinates(lat, lon) }
+  const position = coordinates(lat, lon)
+  if (!hasCoordinates(position)) throw new Error('The IP lookup returned no coordinates.')
+  return { timezone, locale: new Intl.Locale(locale).toString(), ...position }
 }
 
 const followingIp = (rule) => rule?.configuration === 'ipAddress'

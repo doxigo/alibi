@@ -1,6 +1,9 @@
 // Runs in the selected page, so its CSP and Alibi cover both apply.
 export default async function diagnose() {
-  const read = () => ({ timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, locale: Intl.DateTimeFormat().resolvedOptions().locale, language: navigator.language })
+  const read = (realm = globalThis) => {
+    const { timeZone, locale } = realm.Intl.DateTimeFormat().resolvedOptions()
+    return { timezone: timeZone, temporalZone: realm.Temporal?.Now?.timeZoneId?.(), locale, language: realm.navigator.language }
+  }
   const result = { page: read() }
   const attempt = async (job) => {
     try { return await job() } catch (error) { return { error: error.message } }
@@ -10,8 +13,7 @@ export default async function diagnose() {
     frame.hidden = true
     document.documentElement.append(frame)
     try {
-      const realm = frame.contentWindow
-      return { timezone: realm.Intl.DateTimeFormat().resolvedOptions().timeZone, locale: realm.Intl.DateTimeFormat().resolvedOptions().locale, language: realm.navigator.language }
+      return read(frame.contentWindow)
     } finally { frame.remove() }
   })
   const worker = async (type) => {

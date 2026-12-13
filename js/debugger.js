@@ -52,7 +52,7 @@ const emulate = (target, { timezone, locale, lat, lon }, worker = false) =>
     locale && send(target, 'Emulation.setLocaleOverride', { locale }),
     !worker && send(target, 'Emulation.clearGeolocationOverride'),
     !worker && hasCoordinates({ lat, lon }) && send(target, 'Emulation.setGeolocationOverride', { latitude: lat, longitude: lon, accuracy: 1 }),
-    // Sets navigator.language(s) (and the header, which background.js also sets for timing's sake).
+    // Sets navigator.language(s) (and the header, which policies.js also sets for timing's sake).
     // Chrome adds the q-values itself.
     // A cover without a locale gets the browser's own list back.
     userAgent.then((ua) => ua && send(target, 'Emulation.setUserAgentOverride', {

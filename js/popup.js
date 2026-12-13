@@ -51,15 +51,6 @@ Object.entries(locationsConfigurations).forEach(([key, location]) => {
   locationsOptGroup.appendChild(option)
 })
 
-// Only asked when "Match my IP address" is chosen, so opening the popup leaks nothing.
-// From then on background.js keeps that cover following the connection.
-let ipRequest = null
-const fetchIpCover = () =>
-  (ipRequest ??= lookupIp().catch((error) => {
-    ipRequest = null
-    throw error
-  }))
-
 const isTimeZone = (value) => {
   try {
     new Intl.DateTimeFormat('en-US', { timeZone: value })
@@ -184,7 +175,7 @@ const describe = (cover) => {
     }
   }
   const lead = cover.site ? `${cover.site} configured for` : 'Configured for'
-  // A companion holds the computer's own clock on this zone too (background.js, systemHeld).
+  // A companion holds the computer's own clock on this zone too (companion.js, systemHeld).
   const system = zone && sameZone(zone, stored.systemZone) ? onSystem : null
   if (preset) {
     const [city, country = ''] = preset.name.split(', ')
@@ -265,6 +256,7 @@ const renderScope = () => {
 }
 
 const selectScope = (next) => {
+  ipRequest = null
   flushSave()
   scope = next
   writeFields(scope === 'site' ? siteRule() : stored)
@@ -352,29 +344,50 @@ const markPending = (pending) => {
   reloadLabel.textContent = pending ? 'Reload to apply' : 'Reload tab'
 }
 
-const persist = async (action) => {
+const save = async (action) => {
   try {
-    stored = { ...stored, ...await saveSettings(action) }
+    const updated = await saveSettings(action)
+    stored = { ...stored, ...updated }
     markPending(true)
     refreshStatus()
+    return true
   } catch (error) {
     fieldError.textContent = error.message
     fieldError.hidden = false
     updateHint()
+    return false
   }
 }
 
-const saveToStorage = () => {
-  renderStrike()
-  // Keep the last good settings until a typo is fixed; a bad zone or locale would break pages.
-  if (!validate()) return
-  return persist(edit(readFields()))
+const saving = new Set()
+const persist = (action) => {
+  const write = save(action)
+  saving.add(write)
+  write.finally(() => saving.delete(write))
+  return write
 }
 
-const handleConfigurationChange = async () => {
+let saveTimer
+let queuedSave
+let ipRequest
+let editRevision = 0
+const cancelPendingEdit = () => {
+  editRevision++
+  clearTimeout(saveTimer)
+  queuedSave = null
+  ipRequest = null
+}
+
+const saveToStorage = (ipChecked) => {
+  renderStrike()
+  // Keep the last good settings until a typo is fixed; a bad zone or locale would break pages.
+  if (!validate()) return false
+  return persist({ ...edit(readFields()), ipChecked })
+}
+
+const handleConfigurationChange = () => {
+  cancelPendingEdit()
   const configuration = configurationSelect.value
-  const requestedScope = scope
-  const requestedSite = ruleKey
   ipError.hidden = true
   updateHint()
 
@@ -383,38 +396,44 @@ const handleConfigurationChange = async () => {
   } else if (configuration === 'ipAddress') {
     // Nothing is saved until the lookup lands, so the strike keeps the cover that still applies.
     renderStrike({ lead: 'Looking up your IP address…', meta: 'Asking GeoJS' })
-    try {
-      const ip = await fetchIpCover()
-      if (configurationSelect.value !== 'ipAddress' || scope !== requestedScope || ruleKey !== requestedSite) return // the user moved on while we waited
+    const request = lookupIp().then(({ cover: ip, checked }) => {
+      if (ipRequest !== request) return false
+      ipRequest = null
       setInputs(ip.timezone, ip.locale, ip.lat, ip.lon)
-    } catch {
-      if (scope !== requestedScope || ruleKey !== requestedSite || configurationSelect.value !== 'ipAddress') return
-      configurationSelect.value = (scope === 'site' ? siteRule() : stored)?.configuration || 'browserDefault'
+      return saveToStorage(checked)
+    }, () => {
+      if (ipRequest !== request) return false
+      ipRequest = null
+      writeFields(scope === 'site' ? siteRule() : stored)
       renderStrike()
       ipError.hidden = false
       updateHint()
-      return
-    }
+      return false
+    })
+    ipRequest = request
+    return request
   } else {
     const selectedLocation = locationsConfigurations[configuration]
     setInputs(selectedLocation.timezone, selectedLocation.locale, selectedLocation.lat, selectedLocation.lon)
   }
 
-  saveToStorage()
+  return saveToStorage()
 }
 
-let saveTimer
-let queuedSave
-const flushSave = () => {
+const flushSave = async () => {
+  const revision = editRevision
   clearTimeout(saveTimer)
   const action = queuedSave
   queuedSave = null
-  return action ? persist(action) : Promise.resolve()
+  if (action) persist(action)
+  const pending = [...saving]
+  if (ipRequest) pending.push(ipRequest)
+  const results = await Promise.all(pending)
+  return revision === editRevision && results.every(Boolean)
 }
 const handleInputChange = () => {
   configurationSelect.value = 'custom'
-  clearTimeout(saveTimer)
-  queuedSave = null
+  cancelPendingEdit()
   const valid = validate()
   renderStrike()
   if (!valid) return
@@ -426,7 +445,7 @@ window.addEventListener('pagehide', flushSave)
 // --- Wiring ----------------------------------------------------------------------------------
 
 reloadButton.addEventListener('click', async () => {
-  await flushSave()
+  if (!await flushSave()) return
   await chrome.tabs.reload(activeTab.id)
   markPending(false)
 })
@@ -454,6 +473,7 @@ for (const tab of [scopeAllTab, scopeSiteTab]) {
   })
 }
 $('#addSiteRule').addEventListener('click', async () => {
+  editRevision++
   // Its own WebRTC seal starts off: it's one added to Chrome's, never taken from it.
   const { configuration, timezone, locale, lat, lon, useDebuggerApi } = stored
   await persist({ command: 'cover', site: ruleKey, changes: { configuration, timezone, locale, lat, lon, useDebuggerApi } })
@@ -461,6 +481,7 @@ $('#addSiteRule').addEventListener('click', async () => {
   configurationSelect.focus()
 })
 removeSiteRuleButton.addEventListener('click', async () => {
+  cancelPendingEdit()
   await persist({ command: 'removeSite', site: ruleKey })
   selectScope('site')
   $('#addSiteRule').focus()
@@ -468,6 +489,7 @@ removeSiteRuleButton.addEventListener('click', async () => {
 
 for (const input of [stealthInput, deepInput]) {
   input.addEventListener('change', () => {
+    editRevision++
     renderMode()
     persist(edit({ useDebuggerApi: deepInput.checked }))
   })
@@ -476,6 +498,7 @@ for (const input of [stealthInput, deepInput]) {
 // reload for Chrome's seal: Chrome applies it to the next connection they make. A site's own is in its pages.
 for (const input of [openInput, sealedInput]) {
   input.addEventListener('change', () => {
+    editRevision++
     const changes = edit({ sealWebRtc: sealedInput.checked })
     persist(changes).then(renderWebRtc)
     if (scope === 'site') markPending(true)
@@ -485,12 +508,16 @@ $('#userScriptsLink').addEventListener('click', () =>
   chrome.tabs.create({ url: `chrome://extensions/?id=${chrome.runtime.id}` })
 )
 
+let statusRevision = 0
 const refreshStatus = async () => {
   if (!activeTab?.id) return
+  const revision = ++statusRevision
   const result = await chrome.runtime.sendMessage({ status: activeTab.id }).catch(() => null)
+  if (revision !== statusRevision) return
   const status = result?.status ?? { state: 'configured', detail: result?.error ?? 'Reload to check this tab.' }
-  const labels = { applied: 'Applied', configured: 'Configured', failed: 'Failed', 'reload-required': 'Reload required', off: 'Off' }
-  modeNote.textContent = status.state === 'failed' ? 'Failed. Open Manage for details.' : `${labels[status.state] ?? 'Configured'}. ${status.mode ?? (deepInput.checked ? 'Deep' : 'Stealth')} mode.`
+  const labels = { applied: 'Applied', configured: 'Configured', failed: 'Failed', partial: 'Partial', 'reload-required': 'Reload required', off: 'Off' }
+  const label = labels[status.state] ?? 'Configured'
+  modeNote.textContent = ['failed', 'partial'].includes(status.state) ? `${label}. Open Manage for details.` : `${label}. ${status.mode ?? (deepInput.checked ? 'Deep' : 'Stealth')} mode.`
   modeNote.title = status.detail
   $('#recoverDeep').hidden = !(result?.site && result.cover?.useDebuggerApi && status.state === 'failed' && status.mode === 'Deep')
   $('#recoverDeep').dataset.site = result?.site ?? ''
@@ -501,7 +528,7 @@ const refreshStatus = async () => {
 $('#recoverDeep').addEventListener('click', async () => {
   const button = $('#recoverDeep')
   button.disabled = true
-  try { await flushSave(); await recoverDeep(activeTab.id, button.dataset.site) }
+  try { if (await flushSave()) await recoverDeep(activeTab.id, button.dataset.site) }
   catch (error) { modeNote.textContent = error.message }
   finally { button.disabled = false }
 })
@@ -522,17 +549,18 @@ selectScope(scope)
 requestAnimationFrame(() => requestAnimationFrame(() => document.body.classList.add('settled')))
 setInterval(updateClock, 1000)
 $('#manageButton').addEventListener('click', async () => {
-  await flushSave()
+  if (!await flushSave()) return
   chrome.tabs.create({ url: chrome.runtime.getURL(`html/manage.html?tab=${activeTab?.id ?? ''}`) })
 })
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'session') return refreshStatus()
+  if (area === 'session' && (changes[`protection-${activeTab?.id}`] || changes.headerError)) return refreshStatus()
   if (area !== 'local') return
+  if (scope === 'site' && siteRule() && changes.sites && !Object.hasOwn(changes.sites.newValue ?? {}, ruleKey)) cancelPendingEdit()
   for (const [key, change] of Object.entries(changes)) {
     if (change.newValue === undefined) delete stored[key]
     else stored[key] = change.newValue
   }
-  if (!queuedSave && !coverFields.contains(document.activeElement)) {
+  if (!queuedSave && !ipRequest && !coverFields.contains(document.activeElement)) {
     writeFields(scope === 'site' ? siteRule() : stored)
     const record = scope === 'site' && siteRule() ? coverFor(ruleKey, stored) : stored
     ;(record.useDebuggerApi ? deepInput : stealthInput).checked = true

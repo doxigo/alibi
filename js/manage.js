@@ -7,6 +7,7 @@ const $ = (selector) => document.querySelector(selector)
 let stored = await chrome.storage.local.get([...SETTINGS_KEYS, 'importUndo'])
 let selected = null
 let configuration = 'custom'
+let ipChecked
 let expiry = null
 let dirty = false
 let revision = 0
@@ -43,8 +44,9 @@ const showPreset = () => {
   preset.value = configuration
   if (preset.selectedIndex < 0) preset.value = ''
 }
-const showCover = (cover) => {
+const showCover = (cover, checked) => {
   revision++
+  ipChecked = checked
   configuration = cover.configuration ?? 'custom'
   showPreset()
   for (const key of ['timezone', 'locale', 'lat', 'lon']) $(`#${key}`).value = cover[key] ?? ''
@@ -118,12 +120,12 @@ $('#preset').addEventListener('change', run(async () => {
     dirty = true
     return
   }
-  const site = selected
+  const site = selected, requestedRevision = revision
   $('#preset').disabled = true
   try {
-    const cover = choice === 'ipAddress' ? await lookupIp() : locations[choice] ?? {}
-    if (selected !== site) return
-    showCover({ ...cover, configuration: choice, useDebuggerApi: $('#mode').value === 'deep', sealWebRtc: $('#seal').checked })
+    const { cover, checked } = choice === 'ipAddress' ? await lookupIp() : { cover: locations[choice] ?? {} }
+    if (selected !== site || requestedRevision !== revision) return
+    showCover({ ...cover, configuration: choice, useDebuggerApi: $('#mode').value === 'deep', sealWebRtc: $('#seal').checked }, checked)
     dirty = true
   } finally {
     showPreset()
@@ -134,7 +136,7 @@ $('#editor').addEventListener('submit', run(async () => {
   if ($('#preset').disabled) throw new Error('Wait for the IP lookup to finish before saving.')
   const cover = fields()
   const site = selected, savedRevision = revision
-  await save({ command: 'cover', site, changes: cover })
+  await save({ command: 'cover', site, changes: cover, ipChecked })
   if (selected === site && revision === savedRevision) selectRule(site)
   notice('Cover saved. Open tabs show whether a reload is needed.')
 }))
@@ -279,11 +281,16 @@ $('#checkTab').addEventListener('click', run(async () => {
   $('#checkTab').textContent = 'Checking...'
   let timer
   try {
-    const answer = await refreshStatus()
+    const [answer, target] = await Promise.all([refreshStatus(), chrome.webNavigation.getFrame({ tabId, frameId: 0 })])
     if (!answer?.ok) throw new Error(answer?.error ?? 'Status unavailable.')
+    if (!target?.documentId || revision !== diagnosticRevision || Number($('#tabs').value) !== tabId) {
+      throw new Error('The tab changed. Run diagnostics again.')
+    }
+    const origin = new URL(target.url).origin
+    if (!window.confirm(`Run diagnostics for ${origin}?\n\nThe header check can send this site origin to httpbingo.org. Both httpbingo.org and Google's STUN server can see your IP address.`)) return
     const expected = answer.cover
     const [{ result, documentId }] = await Promise.race([
-      chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func: diagnose }),
+      chrome.scripting.executeScript({ target: { tabId, documentIds: [target.documentId] }, world: 'MAIN', func: diagnose }),
       new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('The page did not finish its checks. Reload it and try again.')), 8000) }),
     ])
     const frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 })
@@ -302,7 +309,8 @@ $('#checkTab').addEventListener('click', run(async () => {
     }
     for (const name of ['page', 'frame', 'classic', 'module']) {
       const observed = result[name]
-      row(`${name}: time zone / locale / language`, `${expected.timezone ?? 'Browser default'} / ${expected.locale ?? 'Browser default'}`, observed?.error ?? `${observed?.timezone} / ${observed?.locale} / ${observed?.language}`)
+      const temporal = observed?.temporalZone && observed.temporalZone !== observed.timezone ? ` (Temporal reports ${observed.temporalZone})` : ''
+      row(`${name}: time zone / locale / language`, `${expected.timezone ?? 'Browser default'} / ${expected.locale ?? 'Browser default'}`, observed?.error ?? `${observed?.timezone}${temporal} / ${observed?.locale} / ${observed?.language}`)
     }
     row('Accept-Language header', expected.locale ? languagesFor(expected.locale).join(', ') : 'Browser default', result.headers.error ?? result.headers.language)
     row('Geolocation', expected.lat == null ? 'Browser default' : `${expected.lat}, ${expected.lon}`, result.geolocation.error ?? `${result.geolocation.latitude}, ${result.geolocation.longitude}`)
@@ -312,8 +320,12 @@ $('#checkTab').addEventListener('click', run(async () => {
   } finally { clearTimeout(timer); checking = false; $('#checkTab').disabled = !Number($('#tabs').value); $('#checkTab').textContent = 'Run diagnostics' }
 }))
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && SETTINGS_KEYS.some((key) => key !== 'profiles' && Object.hasOwn(changes, key))) invalidateDiagnostics()
-  if (area === 'session' && Object.hasOwn(changes, `protection-${$('#tabs').value}`)) invalidateDiagnostics()
+  const coverChanged = area === 'local' && SETTINGS_KEYS.some((key) => key !== 'profiles' && Object.hasOwn(changes, key))
+  if (coverChanged) invalidateDiagnostics()
+  if (area === 'session') {
+    if (!changes.headerError && !Object.hasOwn(changes, `protection-${$('#tabs').value}`)) return
+    invalidateDiagnostics()
+  }
   if (area === 'local') {
     if (changes.sealWebRtc) queueMicrotask(showWebRtcPolicy)
     if (changes.importUndo) $('#undoImport').hidden = !changes.importUndo.newValue
@@ -321,8 +333,9 @@ chrome.storage.onChanged.addListener((changes, area) => {
       if (value.newValue === undefined) delete stored[key]
       else stored[key] = value.newValue
     }
-    renderLists()
-    if (!dirty) selectRule(selected && Object.hasOwn(stored.sites ?? {}, selected) ? selected : null)
+    if (!dirty && coverChanged) {
+      selectRule(selected && Object.hasOwn(stored.sites ?? {}, selected) ? selected : null)
+    } else if (changes.sites || changes.profiles) renderLists()
   }
   refreshStatus()
 })

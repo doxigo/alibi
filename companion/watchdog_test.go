@@ -67,7 +67,10 @@ func at(country string) cover {
 
 func TestJudge(t *testing.T) {
 	s := defaultSettings()
-	none := leakReport{Checked: time.Now(), IPv6: "seen", DNS: geoAnswer{IP: "1.1.1.1", Org: "Cloudflare, Inc."}}
+	matching := func(country string) leakReport {
+		return leakReport{Checked: time.Now(), IPv6: "seen", IPv6At: geoAnswer{Country: country}, DNS: geoAnswer{IP: "1.1.1.1", Country: "DE"}}
+	}
+	none := matching("TJ")
 	for _, c := range []struct {
 		name  string
 		place cover
@@ -80,23 +83,114 @@ func TestJudge(t *testing.T) {
 		{"no answer yet", cover{}, none, "IR", s, unknown, ""},
 		{"away from home", at("TJ"), none, "IR", s, fine, ""},
 		// No countries picked: every place passes, at home too, as in Whereabouts.
-		{"at home, no countries picked", at("IR"), none, "IR", s, fine, ""},
-		{"blocked home", at("IR"), none, "IR", settings{Blocked: []string{"IR"}}, wrong, "in Iran, which you blocked"},
-		{"home unknown", at("IR"), none, "", s, fine, ""},
-		{"blocked", at("RU"), none, "IR", settings{Blocked: []string{"RU"}}, wrong, "in Russia, which you blocked"},
-		{"not allowed", at("DE"), none, "IR", settings{Allowed: []string{"NO", "SE"}}, wrong, "in Germany, which isn't one of your countries"},
-		{"allowed", at("NO"), none, "IR", settings{Allowed: []string{"NO", "SE"}}, fine, ""},
+		{"at home, no countries picked", at("IR"), matching("IR"), "IR", s, fine, ""},
+		{"blocked home", at("IR"), matching("IR"), "IR", settings{Blocked: []string{"IR"}}, wrong, "in Iran, which you blocked"},
+		{"home unknown", at("IR"), matching("IR"), "", s, fine, ""},
+		{"blocked", at("RU"), matching("RU"), "IR", settings{Blocked: []string{"RU"}}, wrong, "in Russia, which you blocked"},
+		{"not allowed", at("DE"), matching("DE"), "IR", settings{Allowed: []string{"NO", "SE"}}, wrong, "in Germany, which isn't one of your countries"},
+		{"allowed", at("NO"), matching("NO"), "IR", settings{Allowed: []string{"NO", "SE"}}, fine, ""},
 		// With a list of countries, home is just another country that isn't on it.
-		{"allowed home", at("IR"), none, "IR", settings{Allowed: []string{"IR"}}, fine, ""},
+		{"allowed home", at("IR"), matching("IR"), "IR", settings{Allowed: []string{"IR"}}, fine, ""},
 		{"IPv6 elsewhere", at("TJ"), leakReport{IPv6: "seen", IPv6At: geoAnswer{Country: "IR"}}, "IR", s, wrong, "IPv6 traffic comes out in Iran, outside the VPN"},
-		{"IPv6 with the VPN", at("TJ"), leakReport{Checked: time.Now(), IPv6: "seen", IPv6At: geoAnswer{Country: "TJ"}}, "IR", s, fine, ""},
+		{"IPv6 with the VPN", at("TJ"), matching("TJ"), "IR", s, fine, ""},
 		{"DNS at home", at("TJ"), leakReport{DNS: geoAnswer{Country: "IR", CountryName: "Iran", City: "Tehran", Org: "TCI"}}, "IR", s, wrong, "DNS lookups go through Tehran, Iran (TCI), outside the VPN"},
-		{"DNS abroad", at("TJ"), leakReport{Checked: time.Now(), IPv6: "seen", DNS: geoAnswer{Country: "DE", CountryName: "Germany", Org: "Google LLC"}}, "IR", s, fine, ""},
+		{"DNS abroad", at("TJ"), leakReport{Checked: time.Now(), IPv6: "seen", IPv6At: geoAnswer{Country: "TJ"}, DNS: geoAnswer{Country: "DE", CountryName: "Germany", Org: "Google LLC"}}, "IR", s, fine, ""},
 	} {
 		got, problems := judge(c.place, c.leaks, c.home, c.s)
 		if got != c.want || (c.says != "" && !strings.Contains(strings.Join(problems, " "), c.says)) || (c.says == "" && len(problems) > 0) {
 			t.Errorf("%s: %v %q, want %v saying %q", c.name, got, problems, c.want, c.says)
 		}
+	}
+}
+
+func TestRecoveryAlertWaitsForVerifiedResults(t *testing.T) {
+	var alerts alertState
+	if alerts.update(unknown, "") || alerts.update(fine, "") {
+		t.Fatal("sent a recovery without a prior warning")
+	}
+	if !alerts.update(wrong, "DNS") || alerts.update(unknown, "") || alerts.update(wrong, "DNS") {
+		t.Fatal("lost or repeated a warning while waiting for checks")
+	}
+	if !alerts.update(wrong, "IPv6") || alerts.update(unknown, "") || !alerts.update(fine, "") || alerts.update(fine, "") {
+		t.Fatal("expected a changed warning followed by exactly one recovery")
+	}
+}
+
+func TestDelayedReportCannotReplaceTheLatestConnection(t *testing.T) {
+	g, _, reports := newAgent(t)
+	g.found, g.have = exit("Asia/Tokyo", "JP"), true
+	g.reassert()
+	g.found = exit("Europe/Oslo", "NO")
+	g.release()
+	var s connectionState
+	if accepted, recheck := s.recordConnection((*reports)[1]); !accepted || !recheck {
+		t.Fatal("newer report did not request a check")
+	}
+	if accepted, recheck := s.recordConnection((*reports)[0]); accepted || recheck || s.place.Country != "NO" || s.generation != 1 {
+		t.Fatalf("delayed report changed the current connection: %+v", s)
+	}
+}
+
+func TestLeakChecksBelongToOneConnection(t *testing.T) {
+	var s connectionState
+	record := func(r agentReport) bool {
+		r.Sequence = s.lastReport + 1
+		accepted, recheck := s.recordConnection(r)
+		if !accepted {
+			t.Fatal("rejected an in-order report")
+		}
+		return recheck
+	}
+	a := agentReport{Place: cover{Country: "NO", IP: "192.0.2.1"}, VPN: true}
+	b := agentReport{Place: cover{Country: "NO", IP: "192.0.2.2"}, VPN: true}
+	report := leakReport{Checked: time.Now(), IPv6: "seen", IPv6At: geoAnswer{Country: "NO"}, DNS: geoAnswer{Country: "NO"}}
+	if !record(a) || !s.recordLeaks(s.generation, report) {
+		t.Fatal("first check not accepted")
+	}
+	before := s.generation
+	if record(a) || s.leaks.Checked.IsZero() {
+		t.Fatal("unchanged exit discarded a valid result")
+	}
+	if !record(b) || !s.leaks.Checked.IsZero() || s.recordLeaks(before, report) {
+		t.Fatal("new exit reused a previous check")
+	}
+	if !record(a) || s.recordLeaks(before, report) {
+		t.Fatal("returning to the previous IP accepted its old check")
+	}
+	offline := a
+	offline.Err = errors.New("offline")
+	if record(offline) || s.recordLeaks(s.generation, report) {
+		t.Fatal("offline connection accepted a check")
+	}
+	if !record(a) || !s.recordLeaks(s.generation, report) {
+		t.Fatal("reconnection didn't accept a new check")
+	}
+	a.VPN = false
+	if !record(a) || !s.leaks.Checked.IsZero() {
+		t.Fatal("VPN change reused a previous check")
+	}
+}
+
+func TestMissingDNSCountryIsUnknownAndRetried(t *testing.T) {
+	lookups := 0
+	c := leakChecker{
+		resolverIP: func(context.Context) (string, error) { return "192.0.2.1", nil },
+		about: remembered(func(context.Context, string) (geoAnswer, error) {
+			lookups++
+			if lookups == 1 {
+				return geoAnswer{}, nil
+			}
+			return geoAnswer{Country: "DE"}, nil
+		}, time.Hour, time.Now),
+		overIPv6: func(context.Context) (geoAnswer, error) { return geoAnswer{Country: "DE"}, nil },
+	}
+	r := c.check(context.Background())
+	if got, _ := judge(at("DE"), r, "IR", defaultSettings()); got != unknown || r.DNSErr == "" {
+		t.Fatalf("missing country: %v, %+v", got, r)
+	}
+	r = c.check(context.Background())
+	if got, _ := judge(at("DE"), r, "IR", defaultSettings()); got != fine || lookups != 2 {
+		t.Fatalf("retry: %v, %+v", got, r)
 	}
 }
 

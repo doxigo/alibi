@@ -95,6 +95,12 @@ try {
   assert.equal(await read(tab.id, 'Intl.DateTimeFormat().resolvedOptions().timeZone'), 'Asia/Tokyo')
   await evaluate(`chrome.tabs.reload(${tab.id})`)
   await waitFor(async () => await read(tab.id, 'Intl.DateTimeFormat().resolvedOptions().timeZone') === 'Europe/Oslo', 'updated Stealth cover')
+  if (await read(tab.id, '!!globalThis.Temporal?.Now')) {
+    assert.equal(await read(tab.id, 'Temporal.Now.timeZoneId()'), 'Europe/Oslo')
+    assert.equal(await read(tab.id, 'Temporal.Now.zonedDateTimeISO().timeZoneId'), 'Europe/Oslo')
+    assert.equal(await read(tab.id, 'Temporal.Now.zonedDateTimeISO("Asia/Tokyo").timeZoneId'), 'Asia/Tokyo')
+    console.log('ok native Temporal defaults and explicit zone')
+  }
   await loaded(tab.id)
   assert.deepEqual(await read(tab.id, "[new Date(2024,2,31,2,30).toISOString(),new Date('2024-10-27T02:30').toISOString()]"),
     ['2024-03-31T01:30:00.000Z', '2024-10-27T00:30:00.000Z'], 'missing and repeated local times in Oslo')
@@ -124,13 +130,19 @@ try {
   await read(tab.id, `(()=>{
     const original = fetch;
     window.fetch = (url,options) => url === 'https://httpbingo.org/headers'
-      ? Promise.resolve(Response.json({headers:{'Accept-Language':['nb-NO,nb;q=0.9']}})) : original(url,options);
+      ? (window.headersChecked = true, Promise.resolve(Response.json({headers:{'Accept-Language':['nb-NO,nb;q=0.9']}}))) : original(url,options);
     window.RTCPeerConnection = class { createDataChannel() {} async createOffer(){return {}} async setLocalDescription(){this.onicecandidate({candidate:null})} close(){} };
     return true;
   })()`)
   await waitFor(() => evaluate(`document.querySelector('#tabs').value === '${tab.id}'`), 'diagnostic tab selector')
+  await evaluate('window.confirm = text => { window.promptText = text; return false }; document.querySelector("#checkTab").click()')
+  await waitFor(() => evaluate('!!window.promptText && !document.querySelector("#checkTab").disabled'), 'diagnostic consent')
+  assert.ok((await evaluate('window.promptText')).includes(new URL(url).origin))
+  assert.equal(await read(tab.id, '!!window.headersChecked'), false)
+  await evaluate('window.confirm = () => true')
   await evaluate('document.querySelector("#checkTab").click()')
-  await waitFor(() => evaluate('!document.querySelector("#results").hidden'), 'one-click diagnostics')
+  await waitFor(() => evaluate('!document.querySelector("#results").hidden'), 'confirmed diagnostics')
+  assert.equal(await read(tab.id, '!!window.headersChecked'), true)
   assert.equal(await evaluate('document.querySelectorAll("#results tbody tr").length'), 7)
   assert.match(await evaluate('document.querySelector("#results").textContent'), /No candidates; inconclusive/)
   console.log('ok diagnostic UI with local test responses')
@@ -211,7 +223,7 @@ try {
   await evaluate(`(() => {
     const send = chrome.runtime.sendMessage.bind(chrome.runtime)
     chrome.runtime.sendMessage = (message, ...args) => message.lookupIp
-      ? Promise.resolve({ ok: true, cover: { timezone: 'Europe/Oslo', locale: 'nb-NO', lat: 59.9, lon: 10.7 } })
+      ? Promise.resolve({ ok: true, checked: Date.now(), cover: { timezone: 'Europe/Oslo', locale: 'nb-NO', lat: 59.9, lon: 10.7 } })
       : send(message, ...args)
     document.querySelector('[data-site=""]').click()
     const preset = document.querySelector('#preset')
@@ -220,9 +232,11 @@ try {
     preset.dispatchEvent(new Event('change'))
   })()`)
   await waitFor(() => evaluate("document.querySelector('#timezone').value === 'Europe/Oslo' && !document.querySelector('#preset').disabled"), 'IP location preview')
+  assert.equal(await evaluate("chrome.storage.local.get('ipStatus').then(s => !!s.ipStatus)"), false)
   await evaluate("document.querySelector('#notice').hidden = true; document.querySelector('#editor').requestSubmit()")
   await waitFor(() => evaluate("!document.querySelector('#notice').hidden && document.querySelector('#notice').textContent.startsWith('Cover saved')"), 'IP-following cover saved')
   assert.equal(await evaluate("chrome.storage.local.get('configuration').then(s => s.configuration)"), 'ipAddress')
+  assert.equal(await evaluate("chrome.storage.local.get('ipStatus').then(s => !!s.ipStatus?.lastSuccess)"), true)
   assert.equal(await evaluate("document.querySelector('#preset').value"), 'ipAddress')
   const { sessionId: reopenedManager } = await browser.page(`chrome-extension://${browser.extensionId}/html/manage.html`, true)
   await waitFor(() => browser.evaluate(reopenedManager, "document.querySelector('#preset')?.value === 'ipAddress'"), 'saved IP source after reopening Manage')

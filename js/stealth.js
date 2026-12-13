@@ -1,4 +1,4 @@
-// Injected into every frame's MAIN world by background.js when Deep mode is off.
+// Injected into the MAIN world for active Stealth covers and site-level WebRTC protection.
 // Must stay self-contained: chrome.scripting.executeScript serializes this function, and it
 // re-serializes itself (by its own name) into the blob workers pages start.
 // ponytail: workers started from the site's own files keep the real zone. Wrapping them means a blob,
@@ -17,12 +17,12 @@ export default function stealth(config) {
   let { timezone, locale, lat, lon } = config
   // A bad zone or locale would make every Intl call on the page throw; drop it instead.
   try {
-    new Intl.DateTimeFormat('en-US', { timeZone: timezone ?? undefined })
+    if (timezone) timezone = new Intl.DateTimeFormat('en-US', { timeZone: timezone }).resolvedOptions().timeZone
   } catch {
     timezone = null
   }
   try {
-    Intl.getCanonicalLocales(locale ?? [])
+    if (locale) Intl.getCanonicalLocales(locale)
   } catch {
     locale = null
   }
@@ -30,8 +30,7 @@ export default function stealth(config) {
   // leave Date native, so the next VPN switch reaches this page live, the way Chrome passes on any
   // system time zone change. A fixed cover keeps its zone even if the Mac's moves later.
   // Zones compare as the browser names them: a system it calls Asia/Calcutta is on Asia/Kolkata.
-  if (config.configuration === 'ipAddress' && timezone &&
-    new Intl.DateTimeFormat('en-US', { timeZone: timezone }).resolvedOptions().timeZone === Intl.DateTimeFormat().resolvedOptions().timeZone) timezone = null
+  if (config.configuration === 'ipAddress' && timezone && timezone === Intl.DateTimeFormat().resolvedOptions().timeZone) timezone = null
   const located = Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180
   const covered = !!(timezone || locale || located)
   if (!covered && !config.relay) return // e.g. a site set to its real location
@@ -94,7 +93,7 @@ export default function stealth(config) {
     }
 
     if (locale) {
-      // Same list as the Accept-Language header background.js sets: 'ja-JP' -> ['ja-JP', 'ja'].
+      // Same list as the Accept-Language header policies.js sets: 'ja-JP' -> ['ja-JP', 'ja'].
       const languages = realm.Object.freeze(realm.Array.from(new Set([locale, locale.split('-')[0]])))
       for (const proto of [realm.Navigator?.prototype, realm.WorkerNavigator?.prototype]) {
         if (!proto) continue
@@ -115,11 +114,24 @@ export default function stealth(config) {
     }
 
     if (timezone) {
+      const now = realm.Temporal?.Now
+      if (now) {
+        if (typeof now.timeZoneId === 'function') hook(now, 'timeZoneId', () => timezone)
+        for (const name of ['zonedDateTimeISO', 'plainDateTimeISO', 'plainDateISO', 'plainTimeISO']) {
+          if (typeof now[name] !== 'function') continue
+          hook(now, name, (f, self, args) => {
+            if (args[0] === undefined) args[0] = timezone
+            return Reflect.apply(f, self, args)
+          })
+        }
+      }
+
       const OrigDate = Date
       const DP = Date.prototype
       const getTime = DP.getTime
-      const offsets = new Intl.DateTimeFormat('en-US', { timeZone: timezone, hour: 'numeric', timeZoneName: 'longOffset' })
-      const longName = new Intl.DateTimeFormat(undefined, { timeZone: timezone, timeZoneName: 'long' })
+      const setTime = DP.setTime
+      const DateTimeFormat = Intl.DateTimeFormat
+      let offsets, longName
       let start = Infinity, end = -Infinity, offset
       const offsetAt = (t) => {
         if (!Number.isFinite(t) || Math.abs(t) > 8.64e15) return NaN
@@ -129,6 +141,7 @@ export default function stealth(config) {
           offset = zoned.offsetNanoseconds === 0 ? 0 : -zoned.offsetNanoseconds / 1e6
           end = zoned.getTimeZoneTransition('next')?.epochMilliseconds ?? Infinity
         } else {
+          offsets ??= new DateTimeFormat('en-US', { timeZone: timezone, hour: 'numeric', timeZoneName: 'longOffset' })
           const match = offsets.format(t).match(/GMT([+-])(\d+):(\d+)(?::(\d+))?$/)
           offset = match ? (match[1] === '+' ? -1 : 1) * ((+match[2] * 60 + +match[3]) * 60 + +(match[4] || 0)) * 1000 : 0
           end = t + 1
@@ -147,12 +160,23 @@ export default function stealth(config) {
       const realOffset = DP.getTimezoneOffset
       const realParse = OrigDate.parse
 
-      // Local-time getters read the UTC fields of the shifted instant.
+      // Only getters share this scratch date. Setter arguments can run other date operations during conversion.
+      const local = new OrigDate(NaN)
+      let lastTime
+      const readLocal = (d, getter) => {
+        const t = getTime.call(d)
+        if (t !== lastTime) {
+          setTime.call(local, toLocal(t))
+          lastTime = t
+        }
+        return getter.call(local)
+      }
       for (const name of ['FullYear', 'Month', 'Date', 'Day', 'Hours', 'Minutes', 'Seconds', 'Milliseconds']) {
         const utcGetter = DP[`getUTC${name}`]
-        hook(DP, `get${name}`, (_, d) => utcGetter.call(shifted(d)))
+        hook(DP, `get${name}`, (_, d) => readLocal(d, utcGetter))
       }
-      hook(DP, 'getYear', (_, d) => DP.getUTCFullYear.call(shifted(d)) - 1900)
+      const utcYear = DP.getUTCFullYear
+      hook(DP, 'getYear', (_, d) => readLocal(d, utcYear) - 1900)
       hook(DP, 'getTimezoneOffset', (_, d) => Math.trunc(offsetAt(getTime.call(d)) / 60000) + 0)
 
       // Local-time setters: edit the shifted copy with the UTC setter, then map back.
@@ -163,29 +187,30 @@ export default function stealth(config) {
           // per spec, setFullYear on an invalid date starts from local +0
           if (name === 'FullYear' && Number.isNaN(getTime.call(s))) s.setTime(0)
           Reflect.apply(utcSetter, s, args)
-          return DP.setTime.call(d, fromLocal(getTime.call(s)))
+          return setTime.call(d, fromLocal(getTime.call(s)))
         })
       }
 
       const pad = (n, w = 2) => String(n).padStart(w, '0')
       const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
       const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
-      const dateString = (d) => {
-        const s = shifted(d)
+      const dateString = (s) => {
         const y = s.getUTCFullYear()
         return `${DAYS[s.getUTCDay()]} ${MONTHS[s.getUTCMonth()]} ${pad(s.getUTCDate())} ${y < 0 ? '-' : ''}${pad(Math.abs(y), 4)}`
       }
-      const timeString = (d) => {
+      const timeString = (d, includeDate = false) => {
         const s = shifted(d)
         const off = -Math.trunc(offsetAt(getTime.call(d)) / 60000)
+        longName ??= new DateTimeFormat(undefined, { timeZone: timezone, timeZoneName: 'long' })
         const name = longName.formatToParts(d).find((p) => p.type === 'timeZoneName')?.value
         const gmt = `GMT${off < 0 ? '-' : '+'}${pad(Math.floor(Math.abs(off) / 60))}${pad(Math.abs(off) % 60)}`
-        return `${pad(s.getUTCHours())}:${pad(s.getUTCMinutes())}:${pad(s.getUTCSeconds())} ${gmt} (${name})`
+        const time = `${pad(s.getUTCHours())}:${pad(s.getUTCMinutes())}:${pad(s.getUTCSeconds())} ${gmt} (${name})`
+        return includeDate ? `${dateString(s)} ${time}` : time
       }
       const valid = (d) => !Number.isNaN(getTime.call(d))
-      hook(DP, 'toDateString', (f, d) => (valid(d) ? dateString(d) : Reflect.apply(f, d, [])))
+      hook(DP, 'toDateString', (f, d) => (valid(d) ? dateString(shifted(d)) : Reflect.apply(f, d, [])))
       hook(DP, 'toTimeString', (f, d) => (valid(d) ? timeString(d) : Reflect.apply(f, d, [])))
-      hook(DP, 'toString', (f, d) => (valid(d) ? `${dateString(d)} ${timeString(d)}` : Reflect.apply(f, d, [])))
+      hook(DP, 'toString', (f, d) => (valid(d) ? timeString(d, true) : Reflect.apply(f, d, [])))
 
       // Strings without an explicit zone were parsed as real-local time; re-anchor them to the target zone.
       // ponytail: regex heuristic; misreads oddities like "2024-1-10" (V8 parses that as local, regex says zoned).
@@ -231,7 +256,7 @@ export default function stealth(config) {
       }
     }
 
-    // A site's own WebRTC seal, while Chrome's browser-wide one is off (background.js). Relay candidates
+    // A site's own WebRTC seal, while Chrome's browser-wide one is off (policies.js). Relay candidates
     // only, through TCP or TLS relays, so neither the page nor its relay sees an address that went around
     // a proxy over UDP. As with Chrome's seal, a site with no TCP relay can't connect a call.
     // ponytail: frames[n] reaches a fresh world unsealed, as below; only Chrome's seal can't be got around.

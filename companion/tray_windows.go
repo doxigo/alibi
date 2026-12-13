@@ -56,25 +56,20 @@ type trayApp struct {
 	homeZone    string // home's IANA zone, for its clock; the agent says when home moves
 	homeCountry string // where the connection comes out at home, as the agent says
 	settings    settings
-	place       cover // the last place found
-	looked      bool
-	lookErr     error // the last look's failure, if it failed
-	leaks       leakReport
-	elsewhere   bool   // another user's agent keeps the clock
-	vpn         bool   // a VPN is up
-	autoZone    bool   // Windows' automatic time zone is on
-	reads       string // the zone browsers read now
-	wish        *wish  // Alibi's All sites cover, once Alibi has said
-	system      string // the zone the agent holds Windows on, or ""
-	target      string // the zone Windows should read now
+	connectionState
+	elsewhere bool   // another user's agent keeps the clock
+	autoZone  bool   // Windows' automatic time zone is on
+	reads     string // the zone browsers read now
+	wish      *wish  // Alibi's All sites cover, once Alibi has said
+	system    string // the zone the agent holds Windows on, or ""
+	target    string // the zone Windows should read now
 
 	// Only the window's thread touches these.
 	hwnd, edge     uintptr
 	icon           uintptr
 	iconKey        string
 	taskbarCreated uint32
-	shown          verdict
-	shownProblems  string
+	alerts         alertState
 	quitByUser     bool
 }
 
@@ -205,23 +200,19 @@ type snapshot struct {
 	homeZone    string
 	homeCountry string
 	settings    settings
-	place       cover
-	looked      bool
-	lookErr     error
-	leaks       leakReport
-	elsewhere   bool
-	vpn         bool
-	autoZone    bool
-	reads       string
-	wish        *wish
-	system      string
-	target      string
+	connectionState
+	elsewhere bool
+	autoZone  bool
+	reads     string
+	wish      *wish
+	system    string
+	target    string
 }
 
 func (t *trayApp) snapshot() snapshot {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return snapshot{t.homeZone, t.homeCountry, t.settings, t.place, t.looked, t.lookErr, t.leaks, t.elsewhere, t.vpn, t.autoZone, t.reads, t.wish, t.system, t.target}
+	return snapshot{t.homeZone, t.homeCountry, t.settings, t.connectionState, t.elsewhere, t.autoZone, t.reads, t.wish, t.system, t.target}
 }
 
 // home is the country where the connection coming out means it's home.
@@ -278,17 +269,17 @@ func (t *trayApp) refresh() {
 	v, problems := t.judgeNow(s)
 	said := strings.Join(problems, " ")
 	alerting := s.settings.Alerts
+	changed := t.alerts.update(v, said)
 	switch {
-	case v == wrong && alerting && (t.shown != wrong || said != t.shownProblems):
+	case changed && v == wrong && alerting:
 		t.notify("Not where you meant to be", said, niifWarning)
 		if s.settings.Sound {
 			procMessageBeep.Call(mbIconWarning)
 		}
-	case v == fine && t.shown == wrong && alerting:
+	case changed && v == fine && alerting:
 		t.notify("Back where you meant to be", "Your connection comes out in "+placeName(s.place)+".", niifInfo)
 	}
 	t.showEdge(v == wrong && alerting && s.settings.EdgeLine)
-	t.shown, t.shownProblems = v, said
 }
 
 func (t *trayApp) notify(title, text string, kind uint32) {
@@ -386,13 +377,16 @@ func (t *trayApp) statusLines(s snapshot) []string {
 			lines = append(lines, "⚠  Windows says "+countryName(clock)+"; your connection comes out in "+countryName(s.place.Country))
 		}
 	}
+	if s.lookErr != nil {
+		return append(lines, "DNS and IPv6: current connection unknown")
+	}
 	home := s.home()
 	switch {
 	case s.leaks.IPv6 == "":
 		lines = append(lines, "IPv6: checking…")
 	case s.leaks.IPv6 == "none":
 		lines = append(lines, "IPv6: no result")
-	case s.leaks.IPv6 == "unknown":
+	case s.leaks.IPv6 == "unknown" || s.leaks.IPv6At.Country == "":
 		lines = append(lines, "IPv6: couldn't check; routing is unknown")
 	case s.leaks.IPv6At.Country == s.place.Country:
 		lines = append(lines, "IPv6 country matches; this does not prove VPN routing")
@@ -402,7 +396,7 @@ func (t *trayApp) statusLines(s snapshot) []string {
 	switch {
 	case s.leaks.Checked.IsZero():
 		lines = append(lines, "DNS: checking…")
-	case s.leaks.DNS.IP == "" || s.leaks.DNSErr != "":
+	case s.leaks.DNS.IP == "" || s.leaks.DNS.Country == "" || s.leaks.DNSErr != "":
 		lines = append(lines, "DNS: couldn't check")
 	case home != "" && s.leaks.DNS.Country == home && s.place.Country != home:
 		lines = append(lines, "✗  DNS goes through "+describe(s.leaks.DNS))
@@ -566,12 +560,12 @@ func (t *trayApp) lookNow() {
 func (t *trayApp) report(r agentReport) bool {
 	reads, _ := t.sys.zones.hostZone()
 	t.mu.Lock()
-	moved := false
-	if r.Place.Country != "" {
-		moved = !t.looked || r.Place.IP != t.place.IP || r.Place.Country != t.place.Country
-		t.place, t.looked = r.Place, true
+	accepted, moved := t.recordConnection(r)
+	if !accepted {
+		t.mu.Unlock()
+		return false
 	}
-	t.lookErr, t.reads, t.wish, t.system, t.target, t.elsewhere, t.vpn, t.autoZone = r.Err, reads, r.Wish, r.System, r.Target, r.Elsewhere, r.VPN, r.AutoZone
+	t.reads, t.wish, t.system, t.target, t.elsewhere, t.autoZone = reads, r.Wish, r.System, r.Target, r.Elsewhere, r.AutoZone
 	if r.HomeZone != "" {
 		t.homeZone = r.HomeZone
 	}
@@ -590,11 +584,13 @@ func countryName(code string) string {
 	return code
 }
 
-func (t *trayApp) setLeaks(r leakReport) {
+func (t *trayApp) setLeaks(generation uint64, r leakReport) {
 	t.mu.Lock()
-	t.leaks = r
+	accepted := t.recordLeaks(generation, r)
 	t.mu.Unlock()
-	procPostMessage.Call(t.hwnd, wmUpdate, 0, 0)
+	if accepted {
+		procPostMessage.Call(t.hwnd, wmUpdate, 0, 0)
+	}
 }
 
 func (t *trayApp) syncOn() bool {
