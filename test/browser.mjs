@@ -100,6 +100,20 @@ try {
     assert.equal(await read(tab.id, 'Temporal.Now.zonedDateTimeISO().timeZoneId'), 'Europe/Oslo')
     assert.equal(await read(tab.id, 'Temporal.Now.zonedDateTimeISO("Asia/Tokyo").timeZoneId'), 'Asia/Tokyo')
     console.log('ok native Temporal defaults and explicit zone')
+    // Around Oslo's 2024 changes, out of order: each stretch between changes is looked up once.
+    assert.deepEqual(await read(tab.id, `(() => {
+      const { Instant } = Temporal, lookUp = Instant.fromEpochMilliseconds
+      let lookups = 0
+      Instant.fromEpochMilliseconds = (ms) => (lookups++, lookUp.call(Instant, ms))
+      try {
+        const spring = Date.UTC(2024, 2, 31, 1), autumn = Date.UTC(2024, 9, 27, 1)
+        const hours = [autumn, spring, spring - 1, autumn - 1, autumn + 1, spring + 1, spring - 1, autumn].map((t) => new Date(t).getHours())
+        const first = lookups
+        for (let i = 0; i < 100; i++) new Date(i % 2 ? spring : autumn).getHours()
+        return { hours, repeated: lookups - first }
+      } finally { Instant.fromEpochMilliseconds = lookUp }
+    })()`), { hours: [2, 3, 1, 2, 2, 3, 1, 2], repeated: 0 })
+    console.log('ok clock changes read out of order')
   }
   await loaded(tab.id)
   assert.deepEqual(await read(tab.id, "[new Date(2024,2,31,2,30).toISOString(),new Date('2024-10-27T02:30').toISOString()]"),

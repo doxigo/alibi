@@ -103,13 +103,33 @@ export default function stealth(config) {
     }
 
     if (timezone || locale) {
-      const withDefaults = ([l, o]) => [
-        orCover(l),
-        { ...o, timeZone: o?.timeZone ?? timezone ?? undefined },
-      ]
+      // With no zone to fill in, options pass through: the browser then reuses its own formatter, and drops
+      // it when the system's zone changes, which a page on "Match my IP address" has to follow.
+      const withDefaults = ([l, o]) => [orCover(l), timezone ? { ...o, timeZone: o?.timeZone ?? timezone } : o]
+      const { DateTimeFormat } = Intl
+      const { getTime } = Date.prototype
       wrapCtor('DateTimeFormat', withDefaults)
-      for (const name of ['toLocaleString', 'toLocaleDateString', 'toLocaleTimeString']) {
-        hook(Date.prototype, name, (f, d, args) => Reflect.apply(f, d, withDefaults(args)))
+      // Any options at all, even just the zone, make the browser build a formatter for every call, some 50
+      // times slower. So a call without options keeps one, spelling out the fields the browser defaults to.
+      const date = { year: 'numeric', month: 'numeric', day: 'numeric' }
+      const time = { hour: 'numeric', minute: 'numeric', second: 'numeric' }
+      for (const [name, fields] of [['toLocaleString', { ...date, ...time }], ['toLocaleDateString', date], ['toLocaleTimeString', time]]) {
+        let last, format
+        hook(Date.prototype, name, (f, d, args) => {
+          const [l, o] = withDefaults(args)
+          if (timezone && args[1] === undefined && (l === undefined || typeof l === 'string')) {
+            let t = NaN
+            try { t = getTime.call(d) } catch {} // not a Date: the browser's own error, below
+            if (!Number.isNaN(t)) {
+              if (!format || l !== last) {
+                format = new DateTimeFormat(l, { ...fields, timeZone: timezone }).format
+                last = l
+              }
+              return format(t)
+            }
+          }
+          return Reflect.apply(f, d, [l, o])
+        })
       }
     }
 
@@ -132,22 +152,33 @@ export default function stealth(config) {
       const setTime = DP.setTime
       const DateTimeFormat = Intl.DateTimeFormat
       let offsets, longName
-      let start = Infinity, end = -Infinity, offset
+      // The stretches between clock changes seen so far, so dates in any order look each one up once.
+      // ponytail: linear scan, emptied at 256 stretches (over a century of summer time); sort if that's ever slow.
+      const spans = []
+      let span = { start: Infinity, end: -Infinity }
       const offsetAt = (t) => {
         if (!Number.isFinite(t) || Math.abs(t) > 8.64e15) return NaN
-        if (t >= start && t < end) return offset
+        if (t >= span.start && t < span.end) return span.offset
+        const seen = spans.find(({ start, end }) => t >= start && t < end)
+        if (seen) return (span = seen).offset
         if (realm.Temporal?.ZonedDateTime?.prototype.getTimeZoneTransition) {
-          const zoned = realm.Temporal.Instant.fromEpochMilliseconds(t).toZonedDateTimeISO(timezone)
-          offset = zoned.offsetNanoseconds === 0 ? 0 : -zoned.offsetNanoseconds / 1e6
-          end = zoned.getTimeZoneTransition('next')?.epochMilliseconds ?? Infinity
+          const at = (ms) => realm.Temporal.Instant.fromEpochMilliseconds(ms).toZonedDateTimeISO(timezone)
+          const zoned = at(t)
+          span = {
+            // 'previous' is strictly before, so ask from 1ms on: a change at t itself starts this stretch.
+            start: at(Math.min(t + 1, 8.64e15)).getTimeZoneTransition('previous')?.epochMilliseconds ?? -Infinity,
+            end: zoned.getTimeZoneTransition('next')?.epochMilliseconds ?? Infinity,
+            offset: zoned.offsetNanoseconds === 0 ? 0 : -zoned.offsetNanoseconds / 1e6,
+          }
+          if (spans.length === 256) spans.length = 0
+          spans.push(span)
         } else {
           offsets ??= new DateTimeFormat('en-US', { timeZone: timezone, hour: 'numeric', timeZoneName: 'longOffset' })
           const match = offsets.format(t).match(/GMT([+-])(\d+):(\d+)(?::(\d+))?$/)
-          offset = match ? (match[1] === '+' ? -1 : 1) * ((+match[2] * 60 + +match[3]) * 60 + +(match[4] || 0)) * 1000 : 0
-          end = t + 1
+          const offset = match ? (match[1] === '+' ? -1 : 1) * ((+match[2] * 60 + +match[3]) * 60 + +(match[4] || 0)) * 1000 : 0
+          span = { start: t, end: t + 1, offset }
         }
-        start = t
-        return offset
+        return span.offset
       }
       const toLocal = (t) => t - offsetAt(t)
       // Date chooses the earlier instant in an overlap and advances by the gap for a missing time.

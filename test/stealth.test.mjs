@@ -91,6 +91,31 @@ if (globalThis.Temporal?.Now?.timeZoneId) {
   console.log('ok native Temporal')
 }
 
+// Calls without options share one formatter per locale: building one for every call is some 50 times slower.
+// With no zone in the cover, they still follow the system when its zone changes.
+execFileSync('node', ['--no-warnings', '--input-type=module', '-e', `
+  import assert from 'node:assert/strict'
+  import stealth from ${JSON.stringify(new URL('../js/stealth.js', import.meta.url).href)}
+  let built = 0
+  Intl.DateTimeFormat = new Proxy(Intl.DateTimeFormat, { construct(target, args) { built++; return new target(...args) } })
+  stealth({ timezone: 'Asia/Tokyo' })
+  built = 0
+  for (let hour = 0; hour < 24; hour++) assert.equal(new Date(hour * 3600000).toLocaleTimeString('en-GB'), String((hour + 9) % 24).padStart(2, '0') + ':00:00')
+  assert.equal(built, 1)
+  assert.equal(new Date(0).toLocaleDateString('de-DE'), '1.1.1970')
+  assert.equal(new Date(NaN).toLocaleString(), 'Invalid Date')
+  assert.throws(() => Date.prototype.toLocaleString.call({}), TypeError)
+`], { stdio: 'inherit' })
+execFileSync('node', ['--no-warnings', '--input-type=module', '-e', `
+  import assert from 'node:assert/strict'
+  import stealth from ${JSON.stringify(new URL('../js/stealth.js', import.meta.url).href)}
+  stealth({ locale: 'en-GB' })
+  assert.equal(new Date(0).toLocaleTimeString(), '00:00:00')
+  process.env.TZ = 'Asia/Tokyo'
+  assert.equal(new Date(0).toLocaleTimeString(), '09:00:00')
+`], { stdio: 'inherit', env: { ...process.env, TZ: 'UTC' } })
+console.log('ok reused formatters')
+
 // Locale defaults + geolocation shape, in one spoofed process.
 execFileSync('node', ['--no-warnings', '--input-type=module', '-e', `
   import assert from 'node:assert/strict'
