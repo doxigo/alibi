@@ -58,6 +58,14 @@ try {
     }
     for (const key of ['same', 'cross']) assert.equal(observed[key].early.zone, 'Asia/Tokyo', key)
     assert.equal((await status(tab.id)).status.state, 'applied')
+    // Two frames of one site share a renderer, whose cover goes with the frame that set it.
+    await read(tab.id, `document.body.append(document.querySelector('iframe[src*="as=cross"]').cloneNode())`)
+    const locales = () => evaluate(`chrome.scripting.executeScript({target:{tabId:${tab.id},allFrames:true},func:()=>[location.search,Intl.NumberFormat().resolvedOptions().locale].join()}).then(r=>r.map(x=>x.result).filter(x=>/cross/.test(x)).join(' '))`)
+    await waitFor(async () => await locales() === '?as=cross,ja-JP ?as=cross,ja-JP', 'second frame of one site')
+    assert.equal((await status(tab.id)).status.state, 'applied')
+    await read(tab.id, `document.querySelector('iframe[src*="as=cross"]').remove()`)
+    await waitFor(async () => await locales() === '?as=cross,ja-JP', 'cover after its holder is gone')
+    await waitFor(async () => (await status(tab.id)).status.state === 'partial', 'status after a momentary gap')
   } else {
     assert.match(deepStatus.detail, /browser blocks Deep mode/)
     assert.equal((await status(tab.id)).status.state, 'failed')

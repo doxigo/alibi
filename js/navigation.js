@@ -1,4 +1,4 @@
-import { applyDebugger, forgetChild, forgetDebugger, startChild } from './debugger.js'
+import { applyDebugger, forgetChild, forgetDebugger, frameMoved, reclaim, startChild } from './debugger.js'
 import { coverFor, coverKey, followsIp, isActive, pageCover, sameZone, siteKey, userScriptsAvailable } from './sites.js'
 import { failed, report } from './protection.js'
 import stealth from './stealth.js'
@@ -30,15 +30,21 @@ export function watchNavigation(getSettings, policies) {
     }
   }
   const reconcileTabs = async (old, current) => {
+    const aimed = []
     for (const tab of await chrome.tabs.query({})) {
       const host = siteKey(tab.url ?? '')
       if (!host) continue
       const previous = coverFor(host, old, 0)
       const next = coverFor(host, current)
       if (coverKey(previous) === coverKey(next) && old.sealWebRtc === current.sealWebRtc) continue
-      if (previous.useDebuggerApi && next.useDebuggerApi && !!previous.sealWebRtc === !!next.sealWebRtc && !!old.sealWebRtc === !!current.sealWebRtc) await aimTab(tab.id, tab.url)
+      if (previous.useDebuggerApi && next.useDebuggerApi && !!previous.sealWebRtc === !!next.sealWebRtc && !!old.sealWebRtc === !!current.sealWebRtc) {
+        await aimTab(tab.id, tab.url)
+        aimed.push(tab)
+      }
       else await report(tab.id, { state: 'reload-required', detail: "Settings changed. Reload to replace this document's cover." })
     }
+    // Tabs can share a renderer, which refuses one tab a new cover while another still holds the old one.
+    for (const tab of aimed) await aimTab(tab.id, tab.url)
   }
   // The new tab page and other browser pages can't be debugged, so leaving one, Deep could only attach
   // once the site was already loading: its first scripts and cross-site frames would miss the cover.
@@ -68,16 +74,43 @@ export function watchNavigation(getSettings, policies) {
     }
   }
 
+  // Where each tab's frames last committed. A frame that stays in its process leaves every renderer's
+  // cover as it was, and most do: an ad that reloads, a link within a site. The address alone can't tell:
+  // a sandboxed page moves out of its own site's process.
+  const documents = new Map()
+  const originOf = (url) => { try { return new URL(url).origin } catch { return null } }
+  // A frame in its parent's process, or not seen before, is no target of its own yet: it holds no cover.
+  const ownDocument = (tabId, frameId) => {
+    const frames = documents.get(tabId)
+    const known = frames?.get(frameId)
+    return known && known.processId !== frames.get(known.parentFrameId)?.processId ? known : null
+  }
+  const commit = ({ tabId, frameId, parentFrameId, processId, url }) => {
+    const known = frameId ? ownDocument(tabId, frameId) : documents.get(tabId)?.get(0) ?? {}
+    if (!frameId || !documents.has(tabId)) documents.set(tabId, new Map())
+    documents.get(tabId).set(frameId, { processId, parentFrameId, origin: originOf(url) })
+    if (known && known.processId !== processId) frameMoved(tabId)
+  }
+
   // Earliest chance: a new tab, while it still shows the blank page its first navigation leaves.
   chrome.tabs.onCreated.addListener((tab) => aimTab(tab.id, tab.pendingUrl ?? tab.url))
   chrome.webNavigation.onBeforeNavigate.addListener(async ({ tabId, frameId, url }) => {
-    if (frameId !== 0 || bouncing.has(tabId)) return
+    if (frameId !== 0) {
+      // Chrome holds these commands until the frame commits, so they reach it in the renderer it moves to.
+      const known = ownDocument(tabId, frameId)
+      if (known && known.origin !== originOf(url)) reclaim(tabId)
+      return
+    }
+    if (bouncing.has(tabId)) return
     await report(tabId, { state: 'configured', detail: "Applying this page's cover." })
     if ((await aimTab(tabId, url, true)) === 'unreachable' && /^https?:/.test(url)) bounce(tabId, url, await deepCover(url))
   })
   // Again at commit, for anything that still slipped past. An unchanged cover is a no-op, so this
   // never disturbs a tab that's already right.
-  chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, url }) => frameId === 0 && !bouncing.has(tabId) && aimTab(tabId, url))
+  chrome.webNavigation.onCommitted.addListener((details) => {
+    commit(details)
+    if (details.frameId === 0 && !bouncing.has(details.tabId)) return aimTab(details.tabId, details.url)
+  })
   // Cross-site iframes and workers wait, paused, for the cover of the page they sit in.
   chrome.debugger.onEvent.addListener((source, method, params) => {
     if (method === 'Target.detachedFromTarget') forgetChild(source.tabId, params.sessionId)
@@ -91,6 +124,7 @@ export function watchNavigation(getSettings, policies) {
   })
   chrome.tabs.onRemoved.addListener((tabId) => {
     forgetDebugger(tabId)
+    documents.delete(tabId)
     chrome.storage.session.remove(`protection-${tabId}`)
   })
 
